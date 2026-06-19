@@ -1,6 +1,6 @@
 # Mini Bank System – Java Spring Boot
 
-![CI](https://github.com/Ayman2004iu/MiniBank-Application/actions/workflows/ci.yml/badge.svg)
+![CI](https://img.shields.io/github/actions/workflow/status/Ayman2004iu/MiniBank-Application/ci.yml?style=for-the-badge&label=CI&logo=githubactions)
 ![Java](https://img.shields.io/badge/Java-21-ED8B00?style=for-the-badge&logo=openjdk&logoColor=white)
 ![Spring Boot](https://img.shields.io/badge/Spring_Boot-3.5.5-6DB33F?style=for-the-badge&logo=springboot&logoColor=white)
 ![MySQL](https://img.shields.io/badge/MySQL-8.0-4479A1?style=for-the-badge&logo=mysql&logoColor=white)
