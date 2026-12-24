@@ -119,7 +119,7 @@ MySQL Database
 |--------|----------|-------------|
 | POST | `/api/transactions/deposit` | Deposit money into account |
 | POST | `/api/transactions/withdraw` | Withdraw money (max: 10,000 per transaction) |
-| POST | `/api/transactions/transfer` | Transfer between accounts (max: 50,000 / max 5 per day) |
+| POST | `/api/transactions/transfer` | Transfer between accounts (max: 50,000 / max 5 per day). Requires `Idempotency-Key` |
 | GET | `/api/transactions/history/{accountNumber}?page=0&size=10` | Paginated transaction history (owner only) |
 
 ### Admin — Requires ADMIN Role
@@ -194,6 +194,7 @@ Content-Type: application/json
 POST /api/transactions/transfer
 Authorization: Bearer <token>
 Content-Type: application/json
+Idempotency-Key: 3f1c2a9e-7b4d-4c1a-9e55-2d8f6a0b1c34
 ```
 ```json
 {
@@ -294,6 +295,24 @@ Thread B: transfer Account MB...2 → Account MB...1   (locks MB...1 first, then
 
 Result: No deadlock — both threads follow the same locking order.
 ```
+
+---
+
+## Idempotent Transfers
+
+`POST /api/transactions/transfer` requires an `Idempotency-Key` header (max 255 characters, a UUID is recommended). Generate one key per transfer and reuse it only when retrying that transfer. Keys are scoped to the authenticated user.
+
+| Case | Result |
+|------|--------|
+| Header missing or blank | 400 |
+| Same key, same payload, transfer already completed | 200 with the original response, balances untouched |
+| Same key, different payload | 409 |
+| Same key while the first request is still running | 409 (or the original response if it has just committed) |
+| Transfer failed (e.g. insufficient funds) | Nothing is stored, the same key can be retried |
+
+The key is recorded in the same database transaction as the balance changes. Stored keys do not expire yet.
+
+Deposit and withdrawal do not use idempotency keys yet.
 
 ---
 

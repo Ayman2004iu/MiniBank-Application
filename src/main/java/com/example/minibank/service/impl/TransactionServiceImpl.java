@@ -3,19 +3,27 @@ package com.example.minibank.service.impl;
 import com.example.minibank.dto.TransactionRequest;
 import com.example.minibank.dto.TransactionResponse;
 import com.example.minibank.exception.DailyTransferLimitExceededException;
+import com.example.minibank.exception.IdempotencyConflictException;
 import com.example.minibank.exception.InsufficientFundsException;
 import com.example.minibank.exception.ResourceNotFoundException;
 import com.example.minibank.exception.SameAccountTransferException;
 import com.example.minibank.exception.TransactionLimitExceededException;
 import com.example.minibank.exception.UnauthorizedAccountAccessException;
 import com.example.minibank.model.Account;
+import com.example.minibank.model.IdempotencyKey;
+import com.example.minibank.model.IdempotencyStatus;
 import com.example.minibank.model.TransactionRecord;
 import com.example.minibank.model.TransactionType;
 import com.example.minibank.repository.AccountRepository;
+import com.example.minibank.repository.IdempotencyKeyRepository;
 import com.example.minibank.repository.TransactionRepository;
 import com.example.minibank.service.TransactionService;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -24,14 +32,25 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
+import java.util.HexFormat;
+import java.util.Optional;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 @Slf4j
 @Service
 public class TransactionServiceImpl implements TransactionService {
 
+    private static final int MAX_IDEMPOTENCY_KEY_LENGTH = 255;
+
     private final AccountRepository accountRepository;
     private final TransactionRepository transactionRepository;
+    private final IdempotencyKeyRepository idempotencyKeyRepository;
+    private final ObjectMapper objectMapper;
 
     @Value("${app.transaction.limits.max-withdraw-amount}")
     private BigDecimal maxWithdrawAmount;
@@ -43,9 +62,13 @@ public class TransactionServiceImpl implements TransactionService {
     private int maxDailyTransfers;
 
     public TransactionServiceImpl(AccountRepository accountRepository,
-                                  TransactionRepository transactionRepository) {
+                                  TransactionRepository transactionRepository,
+                                  IdempotencyKeyRepository idempotencyKeyRepository,
+                                  ObjectMapper objectMapper) {
         this.accountRepository = accountRepository;
         this.transactionRepository = transactionRepository;
+        this.idempotencyKeyRepository = idempotencyKeyRepository;
+        this.objectMapper = objectMapper;
     }
 
     @Override
@@ -88,9 +111,12 @@ public class TransactionServiceImpl implements TransactionService {
         return mapToResponse(tr);
     }
 
+
     @Override
     @Transactional
-    public TransactionResponse transfer(TransactionRequest dto, String email) {
+    public TransactionResponse transfer(TransactionRequest dto, String email, String idempotencyKey) {
+        validateIdempotencyKey(idempotencyKey);
+
         log.info("Transfer attempt: amount={} from={} to={} user={}",
                 dto.getAmount(), dto.getAccountNumber(), dto.getTargetAccountNumber(), email);
 
@@ -101,6 +127,16 @@ public class TransactionServiceImpl implements TransactionService {
         if (dto.getAccountNumber().equals(dto.getTargetAccountNumber())) {
             throw new SameAccountTransferException();
         }
+
+        String keyHash = sha256Hex(idempotencyKey);
+        String requestHash = computeRequestHash(dto, email);
+
+        Optional<IdempotencyKey> existing = idempotencyKeyRepository.findByUserEmailAndKeyHash(email, keyHash);
+        if (existing.isPresent()) {
+            return replay(existing.get(), requestHash);
+        }
+
+        IdempotencyKey idempotencyRecord = reserveIdempotencyKey(email, keyHash, requestHash);
 
         if (dto.getAmount().compareTo(maxTransferAmount) > 0) {
             throw new TransactionLimitExceededException("TRANSFER", maxTransferAmount);
@@ -136,8 +172,13 @@ public class TransactionServiceImpl implements TransactionService {
         TransactionRecord tr = saveTransaction(from, TransactionType.TRANSFER, dto.getAmount(),
                 "to:" + to.getAccountNumber());
 
+        TransactionResponse response = mapToResponse(tr);
+
+        idempotencyRecord.setResponseBody(toJson(response));
+        idempotencyRecord.setStatus(IdempotencyStatus.COMPLETED);
+
         log.info("Transfer successful: amount={} from={} to={}", dto.getAmount(), dto.getAccountNumber(), dto.getTargetAccountNumber());
-        return mapToResponse(tr);
+        return response;
     }
 
     @Override
@@ -157,6 +198,75 @@ public class TransactionServiceImpl implements TransactionService {
         Pageable pageable = PageRequest.of(page, size, Sort.by("timestamp").descending());
         return transactionRepository.findAll(pageable)
                 .map(this::mapToResponse);
+    }
+
+    private void validateIdempotencyKey(String idempotencyKey) {
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            throw new IllegalArgumentException("Idempotency-Key header is required for transfer");
+        }
+        if (idempotencyKey.length() > MAX_IDEMPOTENCY_KEY_LENGTH) {
+            throw new IllegalArgumentException(
+                    "Idempotency-Key header must not exceed " + MAX_IDEMPOTENCY_KEY_LENGTH + " characters");
+        }
+    }
+
+    private TransactionResponse replay(IdempotencyKey record, String requestHash) {
+        if (!record.getRequestHash().equals(requestHash)) {
+            throw new IdempotencyConflictException("Idempotency-Key was already used with a different request");
+        }
+        if (record.getStatus() != IdempotencyStatus.COMPLETED) {
+            throw new IdempotencyConflictException("A request with this Idempotency-Key is still in progress");
+        }
+        log.info("Idempotent replay: returning stored response, transfer not executed again");
+        try {
+            return objectMapper.readValue(record.getResponseBody(), TransactionResponse.class);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Stored idempotent response is unreadable", e);
+        }
+    }
+
+    private IdempotencyKey reserveIdempotencyKey(String email, String keyHash, String requestHash) {
+        IdempotencyKey record = IdempotencyKey.builder()
+                .userEmail(email)
+                .keyHash(keyHash)
+                .requestHash(requestHash)
+                .status(IdempotencyStatus.IN_PROGRESS)
+                .build();
+        try {
+            // Flush now, so a duplicate key fails here, before any account is locked or changed.
+            return idempotencyKeyRepository.saveAndFlush(record);
+        } catch (DataIntegrityViolationException | PessimisticLockingFailureException e) {
+            throw new IdempotencyConflictException(
+                    "A request with this Idempotency-Key is already being processed, retry shortly");
+        }
+    }
+
+    private static String computeRequestHash(TransactionRequest dto, String email) {
+        String canonical = Stream.of(
+                        email,
+                        dto.getAccountNumber(),
+                        dto.getTargetAccountNumber(),
+                        dto.getAmount().stripTrailingZeros().toString())
+                .map(value -> value.length() + ":" + value)
+                .collect(Collectors.joining());
+        return sha256Hex(canonical);
+    }
+
+    private static String sha256Hex(String value) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(digest.digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is not available", e);
+        }
+    }
+
+    private String toJson(TransactionResponse response) {
+        try {
+            return objectMapper.writeValueAsString(response);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Could not serialize transfer response", e);
+        }
     }
 
     private Account findAccountForUpdate(String accountNumber) {

@@ -3,6 +3,7 @@ package com.example.minibank.controller;
 import com.example.minibank.dto.TransactionRequest;
 import com.example.minibank.dto.TransactionResponse;
 import com.example.minibank.service.TransactionService;
+import io.swagger.v3.oas.annotations.Parameter;
 import jakarta.validation.Valid;
 import org.springframework.data.domain.Page;
 import org.springframework.http.ResponseEntity;
@@ -33,9 +34,12 @@ public class TransactionController {
     }
 
     @PostMapping("/transfer")
-    public ResponseEntity<TransactionResponse> transfer(@Valid @RequestBody TransactionRequest dto,
-                                                        Authentication auth) {
-        return ResponseEntity.ok(transactionService.transfer(dto, auth.getName()));
+    public ResponseEntity<TransactionResponse> transfer(
+            @Valid @RequestBody TransactionRequest dto,
+            @Parameter(required = true, description = "Unique per transfer (e.g. a UUID). Reuse it only to retry the same transfer.")
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+            Authentication auth) {
+        return ResponseEntity.ok(transactionService.transfer(dto, auth.getName(), idempotencyKey));
     }
 
     @GetMapping("/history/{accountNumber}")
