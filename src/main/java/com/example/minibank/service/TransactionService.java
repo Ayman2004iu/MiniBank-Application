@@ -7,7 +7,7 @@ import org.springframework.data.domain.Page;
 public interface TransactionService {
     TransactionResponse deposit(TransactionRequest dto, String email);
     TransactionResponse withdraw(TransactionRequest dto, String email);
-    TransactionResponse transfer(TransactionRequest dto, String email);
+    TransactionResponse transfer(TransactionRequest dto, String email, String idempotencyKey);
     Page<TransactionResponse> history(String accountNumber, String email, int page, int size);
     Page<TransactionResponse> getAllHistory(int page, int size);
 }
