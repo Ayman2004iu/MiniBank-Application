@@ -5,9 +5,14 @@ import com.example.minibank.dto.LoginRequest;
 import com.example.minibank.dto.RegisterRequest;
 import com.example.minibank.dto.TransactionRequest;
 import com.example.minibank.repository.AccountRepository;
+import com.example.minibank.repository.IdempotencyKeyRepository;
+import com.example.minibank.repository.TransactionRepository;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -46,6 +51,12 @@ class TransactionControllerIntegrationTest {
 
     @Autowired
     private AccountRepository accountRepository;
+
+    @Autowired
+    private TransactionRepository transactionRepository;
+
+    @Autowired
+    private IdempotencyKeyRepository idempotencyKeyRepository;
 
     private String token;
     private String accountNumber;
@@ -289,7 +300,6 @@ class TransactionControllerIntegrationTest {
 
             List<Integer> statuses = List.of(first.get(20, TimeUnit.SECONDS), second.get(20, TimeUnit.SECONDS));
 
-            // The loser gets 409, or 200 (replay) if it arrived after the winner committed
             assertThat(statuses).contains(200).allMatch(s -> s == 200 || s == 409);
         } finally {
             pool.shutdownNow();
@@ -298,6 +308,79 @@ class TransactionControllerIntegrationTest {
         assertBalance(target, "700");
     }
 
+
+    @ParameterizedTest
+    @ValueSource(strings = {"deposit", "withdraw", "transfer"})
+    void operation_RejectsInvalidAmountPrecision_WithoutSideEffects(String operation) throws Exception {
+        String target = createAccount(token);
+
+        for (String amount : List.of("0.001", "0.005", "1.999", "100.500", "100000000000000000")) {
+            MvcResult result = postAmount(operation, "key-1", target, amount);
+
+            assertThat(result.getResponse().getStatus()).as(amount).isEqualTo(400);
+            JsonNode body = objectMapper.readTree(result.getResponse().getContentAsString());
+            assertThat(body.get("statusCode").asInt()).isEqualTo(400);
+            assertThat(body.get("message").asText())
+                    .startsWith("Validation Failed -> amount:")
+                    .contains("2 decimal places");
+        }
+
+        assertBalance(accountNumber, "500");
+        assertBalance(target, "500");
+        assertThat(transactionRepository.count()).isZero();
+        assertThat(idempotencyKeyRepository.count()).isZero();
+    }
+
+    @Test
+    void amountsWithUpToTwoDecimals_AreAcceptedAndStoredExactly() throws Exception {
+        String target = createAccount(token);
+
+        assertThat(postAmount("deposit", "key-1", target, "100.50").getResponse().getStatus()).isEqualTo(200);
+        assertThat(postAmount("withdraw", "key-1", target, "0.01").getResponse().getStatus()).isEqualTo(200);
+        assertThat(postAmount("transfer", "key-1", target, "25.25").getResponse().getStatus()).isEqualTo(200);
+
+        assertBalance(accountNumber, "575.24");
+        assertBalance(target, "525.25");
+    }
+
+    @Test
+    void transfer_RejectedAmount_DoesNotBurnTheKey() throws Exception {
+        String target = createAccount(token);
+
+        assertThat(postAmount("transfer", "key-1", target, "0.005").getResponse().getStatus()).isEqualTo(400);
+        assertThat(postAmount("transfer", "key-1", target, "0.01").getResponse().getStatus()).isEqualTo(200);
+
+        assertBalance(accountNumber, "499.99");
+        assertBalance(target, "500.01");
+    }
+
+    @Test
+    void transfer_RetryWithDifferentTrailingZeros_ReplaysOriginalResponse() throws Exception {
+        String target = createAccount(token);
+
+        MvcResult first = postAmount("transfer", "key-1", target, "200");
+        MvcResult retry = postAmount("transfer", "key-1", target, "200.00");
+
+        assertThat(first.getResponse().getStatus()).isEqualTo(200);
+        assertThat(retry.getResponse().getStatus()).isEqualTo(200);
+        assertThat(retry.getResponse().getContentAsString())
+                .isEqualTo(first.getResponse().getContentAsString());
+        assertBalance(accountNumber, "300");
+        assertBalance(target, "700");
+    }
+
+
+    private MvcResult postAmount(String operation, String key, String target, String amount) throws Exception {
+        String body = """
+                {"accountNumber":"%s","targetAccountNumber":"%s","amount":%s}
+                """.formatted(accountNumber, target, amount);
+        return mockMvc.perform(post("/api/transactions/" + operation)
+                        .header("Authorization", "Bearer " + token)
+                        .header("Idempotency-Key", key)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andReturn();
+    }
 
     private MvcResult transfer(String authToken, String key, TransactionRequest req) throws Exception {
         return mockMvc.perform(post("/api/transactions/transfer")

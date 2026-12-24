@@ -74,6 +74,8 @@ public class TransactionServiceImpl implements TransactionService {
     @Override
     @Transactional
     public TransactionResponse deposit(TransactionRequest dto, String email) {
+        validateAmountScale(dto.getAmount());
+
         log.info("Deposit attempt: amount={} account={} user={}", dto.getAmount(), dto.getAccountNumber(), email);
 
         Account acc = findAccountForUpdate(dto.getAccountNumber());
@@ -91,6 +93,8 @@ public class TransactionServiceImpl implements TransactionService {
     @Override
     @Transactional
     public TransactionResponse withdraw(TransactionRequest dto, String email) {
+        validateAmountScale(dto.getAmount());
+
         log.info("Withdraw attempt: amount={} account={} user={}", dto.getAmount(), dto.getAccountNumber(), email);
 
         Account acc = findAccountForUpdate(dto.getAccountNumber());
@@ -116,6 +120,7 @@ public class TransactionServiceImpl implements TransactionService {
     @Transactional
     public TransactionResponse transfer(TransactionRequest dto, String email, String idempotencyKey) {
         validateIdempotencyKey(idempotencyKey);
+        validateAmountScale(dto.getAmount());
 
         log.info("Transfer attempt: amount={} from={} to={} user={}",
                 dto.getAmount(), dto.getAccountNumber(), dto.getTargetAccountNumber(), email);
@@ -200,6 +205,13 @@ public class TransactionServiceImpl implements TransactionService {
                 .map(this::mapToResponse);
     }
 
+    private void validateAmountScale(BigDecimal amount) {
+        if (amount.scale() > TransactionRequest.AMOUNT_FRACTION_DIGITS) {
+            throw new IllegalArgumentException(
+                    "Amount must have at most " + TransactionRequest.AMOUNT_FRACTION_DIGITS + " decimal places");
+        }
+    }
+
     private void validateIdempotencyKey(String idempotencyKey) {
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             throw new IllegalArgumentException("Idempotency-Key header is required for transfer");
@@ -233,7 +245,6 @@ public class TransactionServiceImpl implements TransactionService {
                 .status(IdempotencyStatus.IN_PROGRESS)
                 .build();
         try {
-            // Flush now, so a duplicate key fails here, before any account is locked or changed.
             return idempotencyKeyRepository.saveAndFlush(record);
         } catch (DataIntegrityViolationException | PessimisticLockingFailureException e) {
             throw new IdempotencyConflictException(
