@@ -317,6 +317,82 @@ class TransactionServiceImplTest {
     }
 
 
+    @ParameterizedTest
+    @ValueSource(strings = {"0.001", "0.005", "10.999", "100.500"})
+    void deposit_ThrowsException_WhenAmountHasMoreThanTwoDecimals(String amount) {
+        TransactionRequest req = new TransactionRequest("MB00000000000001", new BigDecimal(amount), null);
+
+        assertThatThrownBy(() -> transactionService.deposit(req, "ayman@test.com"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("2 decimal places");
+
+        assertThat(account.getBalance()).isEqualByComparingTo("5000");
+        verifyNoInteractions(accountRepository, transactionRepository, idempotencyKeyRepository);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.001", "0.005", "10.999", "100.500"})
+    void withdraw_ThrowsException_WhenAmountHasMoreThanTwoDecimals(String amount) {
+        TransactionRequest req = new TransactionRequest("MB00000000000001", new BigDecimal(amount), null);
+
+        assertThatThrownBy(() -> transactionService.withdraw(req, "ayman@test.com"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("2 decimal places");
+
+        assertThat(account.getBalance()).isEqualByComparingTo("5000");
+        verifyNoInteractions(accountRepository, transactionRepository, idempotencyKeyRepository);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.001", "0.005", "10.999", "100.500"})
+    void transfer_ThrowsException_WhenAmountHasMoreThanTwoDecimals(String amount) {
+        assertThatThrownBy(() -> transactionService.transfer(transferRequest(amount), "ayman@test.com", "key-1"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("2 decimal places");
+
+        assertThat(account.getBalance()).isEqualByComparingTo("5000");
+        assertThat(targetAccount.getBalance()).isEqualByComparingTo("1000");
+        verifyNoInteractions(accountRepository, transactionRepository, idempotencyKeyRepository);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.01", "10.5", "10.50", "100", "1E+2"})
+    void deposit_AcceptsAmountWithUpToTwoDecimals(String amount) {
+        TransactionRequest req = new TransactionRequest("MB00000000000001", new BigDecimal(amount), null);
+        when(accountRepository.findByAccountNumberForUpdate("MB00000000000001")).thenReturn(Optional.of(account));
+        when(transactionRepository.save(any(TransactionRecord.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        TransactionResponse response = transactionService.deposit(req, "ayman@test.com");
+
+        assertThat(response.getAmount()).isEqualByComparingTo(amount);
+        assertThat(account.getBalance()).isEqualByComparingTo(new BigDecimal("5000").add(new BigDecimal(amount)));
+    }
+
+    @Test
+    void withdraw_AcceptsAmountEqualToBalanceAndLimit_RegardlessOfScale() {
+        account.setBalance(new BigDecimal("10000"));
+        TransactionRequest req = new TransactionRequest("MB00000000000001", new BigDecimal("10000.00"), null);
+        when(accountRepository.findByAccountNumberForUpdate("MB00000000000001")).thenReturn(Optional.of(account));
+        when(transactionRepository.save(any(TransactionRecord.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        transactionService.withdraw(req, "ayman@test.com");
+
+        assertThat(account.getBalance()).isEqualByComparingTo(BigDecimal.ZERO);
+    }
+
+    @Test
+    void transfer_MovesExactlyOneCent() {
+        stubSuccessfulTransfer();
+
+        transactionService.transfer(transferRequest("0.01"), "ayman@test.com", "key-1");
+
+        assertThat(account.getBalance()).isEqualByComparingTo("4999.99");
+        assertThat(targetAccount.getBalance()).isEqualByComparingTo("1000.01");
+    }
+
+
     private TransactionRequest transferRequest(String amount) {
         return new TransactionRequest("MB00000000000001", new BigDecimal(amount), "MB00000000000002");
     }
