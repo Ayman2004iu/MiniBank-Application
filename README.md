@@ -25,6 +25,7 @@ The system handles user authentication, account management, and financial transa
 - **Configurable Transaction Limits** — per-transaction amount & daily transfer count via `application.yml`
 - **Pessimistic Write Locking** to prevent race conditions on concurrent transactions
 - **Deadlock Prevention** via consistent ordered account locking in transfers
+- **Idempotent Transfers** via `Idempotency-Key` header to prevent duplicate transfers on retries
 - Paginated Transaction History per Account (owner-only access)
 - Admin Dashboard — All Users, All Accounts, All Transactions
 - Global Exception Handling with structured JSON error responses
