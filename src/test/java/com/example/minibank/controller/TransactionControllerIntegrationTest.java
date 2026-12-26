@@ -94,6 +94,7 @@ class TransactionControllerIntegrationTest {
 
         mockMvc.perform(post("/api/transactions/deposit")
                         .header("Authorization", "Bearer " + token)
+                        .header("Idempotency-Key", "key-1")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req)))
                 .andExpect(status().isOk())
@@ -118,6 +119,7 @@ class TransactionControllerIntegrationTest {
 
         mockMvc.perform(post("/api/transactions/withdraw")
                         .header("Authorization", "Bearer " + token)
+                        .header("Idempotency-Key", "key-1")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req)))
                 .andExpect(status().isOk())
@@ -131,10 +133,12 @@ class TransactionControllerIntegrationTest {
 
         mockMvc.perform(post("/api/transactions/withdraw")
                         .header("Authorization", "Bearer " + token)
+                        .header("Idempotency-Key", "key-1")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req)))
                 .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.statusCode").value(400));
+                .andExpect(jsonPath("$.statusCode").value(400))
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.startsWith("Insufficient funds")));
     }
 
     @Test
@@ -257,6 +261,7 @@ class TransactionControllerIntegrationTest {
 
         mockMvc.perform(post("/api/transactions/deposit")
                         .header("Authorization", "Bearer " + token)
+                        .header("Idempotency-Key", "top-up-1")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(
                                 new TransactionRequest(accountNumber, BigDecimal.valueOf(500), null))))
@@ -336,8 +341,8 @@ class TransactionControllerIntegrationTest {
         String target = createAccount(token);
 
         assertThat(postAmount("deposit", "key-1", target, "100.50").getResponse().getStatus()).isEqualTo(200);
-        assertThat(postAmount("withdraw", "key-1", target, "0.01").getResponse().getStatus()).isEqualTo(200);
-        assertThat(postAmount("transfer", "key-1", target, "25.25").getResponse().getStatus()).isEqualTo(200);
+        assertThat(postAmount("withdraw", "key-2", target, "0.01").getResponse().getStatus()).isEqualTo(200);
+        assertThat(postAmount("transfer", "key-3", target, "25.25").getResponse().getStatus()).isEqualTo(200);
 
         assertBalance(accountNumber, "575.24");
         assertBalance(target, "525.25");
@@ -369,6 +374,139 @@ class TransactionControllerIntegrationTest {
         assertBalance(target, "700");
     }
 
+
+    @ParameterizedTest
+    @ValueSource(strings = {"deposit", "withdraw"})
+    void operation_SameKeyTwice_AppliesOnceAndReturnsIdenticalResponse(String operation) throws Exception {
+        MvcResult first = postOperation(operation, "key-1", "200");
+        MvcResult retry = postOperation(operation, "key-1", "200.00");
+
+        assertThat(first.getResponse().getStatus()).isEqualTo(200);
+        assertThat(retry.getResponse().getStatus()).isEqualTo(200);
+        assertThat(retry.getResponse().getContentAsString())
+                .isEqualTo(first.getResponse().getContentAsString());
+        assertBalance(accountNumber, operation.equals("deposit") ? "700" : "300");
+        assertThat(transactionRepository.count()).isEqualTo(1);
+        assertThat(idempotencyKeyRepository.count()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"deposit", "withdraw"})
+    void operation_SameKeyDifferentAmount_Returns409(String operation) throws Exception {
+        postOperation(operation, "key-1", "200");
+        MvcResult second = postOperation(operation, "key-1", "100");
+
+        assertThat(second.getResponse().getStatus()).isEqualTo(409);
+        assertBalance(accountNumber, operation.equals("deposit") ? "700" : "300");
+        assertThat(transactionRepository.count()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"deposit", "withdraw"})
+    void operation_MissingBlankOrTooLongKey_Returns400(String operation) throws Exception {
+        mockMvc.perform(post("/api/transactions/" + operation)
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                new TransactionRequest(accountNumber, BigDecimal.valueOf(200), null))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Idempotency-Key header is required"));
+
+        assertThat(postOperation(operation, "   ", "200").getResponse().getStatus()).isEqualTo(400);
+        assertThat(postOperation(operation, "a".repeat(256), "200").getResponse().getStatus()).isEqualTo(400);
+        assertBalance(accountNumber, "500");
+        assertThat(transactionRepository.count()).isZero();
+        assertThat(idempotencyKeyRepository.count()).isZero();
+    }
+
+    @Test
+    void sameKeyAcrossOperations_Returns409() throws Exception {
+        String target = createAccount(token);
+
+        assertThat(postAmount("deposit", "key-1", target, "100").getResponse().getStatus()).isEqualTo(200);
+        assertThat(postAmount("withdraw", "key-1", target, "100").getResponse().getStatus()).isEqualTo(409);
+        assertThat(postAmount("transfer", "key-1", target, "100").getResponse().getStatus()).isEqualTo(409);
+
+        assertBalance(accountNumber, "600");
+        assertBalance(target, "500");
+        assertThat(transactionRepository.count()).isEqualTo(1);
+    }
+
+    @Test
+    void withdraw_RetryAfterBalanceIsDrained_ReplaysOriginalResponse() throws Exception {
+        MvcResult first = postOperation("withdraw", "key-1", "500");
+        MvcResult retry = postOperation("withdraw", "key-1", "500");
+
+        assertThat(retry.getResponse().getStatus()).isEqualTo(200);
+        assertThat(retry.getResponse().getContentAsString())
+                .isEqualTo(first.getResponse().getContentAsString());
+        assertBalance(accountNumber, "0");
+    }
+
+    @Test
+    void withdraw_FailedAttempt_DoesNotBurnTheKey() throws Exception {
+        assertThat(postOperation("withdraw", "key-1", "800").getResponse().getStatus()).isEqualTo(400);
+        assertThat(idempotencyKeyRepository.count()).isZero();
+
+        assertThat(postOperation("deposit", "top-up-1", "500").getResponse().getStatus()).isEqualTo(200);
+        assertThat(postOperation("withdraw", "key-1", "800").getResponse().getStatus()).isEqualTo(200);
+
+        assertBalance(accountNumber, "200");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"deposit", "withdraw"})
+    void operation_ConcurrentRequestsWithSameKey_AppliedOnlyOnce(String operation) throws Exception {
+        List<Integer> statuses = runConcurrently(
+                () -> postOperation(operation, "key-1", "200").getResponse().getStatus(),
+                () -> postOperation(operation, "key-1", "200").getResponse().getStatus());
+
+        assertThat(statuses).contains(200).allMatch(s -> s == 200 || s == 409);
+        assertBalance(accountNumber, operation.equals("deposit") ? "700" : "300");
+        assertThat(transactionRepository.count()).isEqualTo(1);
+    }
+
+    @Test
+    void concurrentDepositAndWithdrawWithSameKey_OnlyOneSucceeds() throws Exception {
+        List<Integer> statuses = runConcurrently(
+                () -> postOperation("deposit", "key-1", "200").getResponse().getStatus(),
+                () -> postOperation("withdraw", "key-1", "200").getResponse().getStatus());
+
+        assertThat(statuses).containsExactlyInAnyOrder(200, 409);
+        assertThat(transactionRepository.count()).isEqualTo(1);
+    }
+
+
+    private List<Integer> runConcurrently(Callable<Integer> first, Callable<Integer> second) throws Exception {
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<Integer> firstStatus = pool.submit(() -> {
+                start.await();
+                return first.call();
+            });
+            Future<Integer> secondStatus = pool.submit(() -> {
+                start.await();
+                return second.call();
+            });
+            start.countDown();
+            return List.of(firstStatus.get(20, TimeUnit.SECONDS), secondStatus.get(20, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private MvcResult postOperation(String operation, String key, String amount) throws Exception {
+        String body = """
+                {"accountNumber":"%s","amount":%s}
+                """.formatted(accountNumber, amount);
+        return mockMvc.perform(post("/api/transactions/" + operation)
+                        .header("Authorization", "Bearer " + token)
+                        .header("Idempotency-Key", key)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andReturn();
+    }
 
     private MvcResult postAmount(String operation, String key, String target, String amount) throws Exception {
         String body = """

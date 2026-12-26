@@ -15,6 +15,10 @@ import org.springframework.web.bind.annotation.*;
 @RequestMapping("/api/transactions")
 public class TransactionController {
 
+    private static final String IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
+    private static final String IDEMPOTENCY_KEY_DESCRIPTION =
+            "Unique per transaction (e.g. a UUID). Reuse it only to retry the same request.";
+
     private final TransactionService transactionService;
 
     public TransactionController(TransactionService transactionService) {
@@ -22,22 +26,28 @@ public class TransactionController {
     }
 
     @PostMapping("/deposit")
-    public ResponseEntity<TransactionResponse> deposit(@Valid @RequestBody TransactionRequest dto,
-                                                       Authentication auth) {
-        return ResponseEntity.ok(transactionService.deposit(dto, auth.getName()));
+    public ResponseEntity<TransactionResponse> deposit(
+            @Valid @RequestBody TransactionRequest dto,
+            @Parameter(required = true, description = IDEMPOTENCY_KEY_DESCRIPTION)
+            @RequestHeader(value = IDEMPOTENCY_KEY_HEADER, required = false) String idempotencyKey,
+            Authentication auth) {
+        return ResponseEntity.ok(transactionService.deposit(dto, auth.getName(), idempotencyKey));
     }
 
     @PostMapping("/withdraw")
-    public ResponseEntity<TransactionResponse> withdraw(@Valid @RequestBody TransactionRequest dto,
-                                                        Authentication auth) {
-        return ResponseEntity.ok(transactionService.withdraw(dto, auth.getName()));
+    public ResponseEntity<TransactionResponse> withdraw(
+            @Valid @RequestBody TransactionRequest dto,
+            @Parameter(required = true, description = IDEMPOTENCY_KEY_DESCRIPTION)
+            @RequestHeader(value = IDEMPOTENCY_KEY_HEADER, required = false) String idempotencyKey,
+            Authentication auth) {
+        return ResponseEntity.ok(transactionService.withdraw(dto, auth.getName(), idempotencyKey));
     }
 
     @PostMapping("/transfer")
     public ResponseEntity<TransactionResponse> transfer(
             @Valid @RequestBody TransactionRequest dto,
-            @Parameter(required = true, description = "Unique per transfer (e.g. a UUID). Reuse it only to retry the same transfer.")
-            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+            @Parameter(required = true, description = IDEMPOTENCY_KEY_DESCRIPTION)
+            @RequestHeader(value = IDEMPOTENCY_KEY_HEADER, required = false) String idempotencyKey,
             Authentication auth) {
         return ResponseEntity.ok(transactionService.transfer(dto, auth.getName(), idempotencyKey));
     }
