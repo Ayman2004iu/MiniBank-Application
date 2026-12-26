@@ -479,7 +479,7 @@ GitHub Actions runs automatically on every push and pull request to `main`:
 - Email Notifications on transactions
 - Cloud Deployment (AWS / Railway)
 - Frontend Application with Angular
-
+- Expiration and cleanup job for stored idempotency keys
 ---
 
 ## Author
