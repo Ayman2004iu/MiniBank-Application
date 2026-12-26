@@ -23,6 +23,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
@@ -30,6 +31,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -98,11 +100,12 @@ class TransactionServiceImplTest {
         TransactionRequest req = new TransactionRequest("MB00000000000001", BigDecimal.valueOf(500), null);
         TransactionRecord savedTr = buildTransactionRecord(TransactionType.DEPOSIT, BigDecimal.valueOf(500));
 
+        stubReservation();
         when(accountRepository.findByAccountNumberForUpdate("MB00000000000001")).thenReturn(Optional.of(account));
         when(accountRepository.save(any())).thenReturn(account);
         when(transactionRepository.save(any())).thenReturn(savedTr);
 
-        TransactionResponse response = transactionService.deposit(req, "ayman@test.com");
+        TransactionResponse response = transactionService.deposit(req, "ayman@test.com", "key-1");
 
         assertThat(response.getType()).isEqualTo(TransactionType.DEPOSIT);
         assertThat(response.getAmount()).isEqualByComparingTo(BigDecimal.valueOf(500));
@@ -114,7 +117,7 @@ class TransactionServiceImplTest {
 
         when(accountRepository.findByAccountNumberForUpdate("MB00000000000001")).thenReturn(Optional.of(account));
 
-        assertThatThrownBy(() -> transactionService.deposit(req, "other@test.com"))
+        assertThatThrownBy(() -> transactionService.deposit(req, "other@test.com", "key-1"))
                 .isInstanceOf(UnauthorizedAccountAccessException.class);
     }
 
@@ -124,11 +127,12 @@ class TransactionServiceImplTest {
         TransactionRequest req = new TransactionRequest("MB00000000000001", BigDecimal.valueOf(500), null);
         TransactionRecord savedTr = buildTransactionRecord(TransactionType.WITHDRAW, BigDecimal.valueOf(500));
 
+        stubReservation();
         when(accountRepository.findByAccountNumberForUpdate("MB00000000000001")).thenReturn(Optional.of(account));
         when(accountRepository.save(any())).thenReturn(account);
         when(transactionRepository.save(any())).thenReturn(savedTr);
 
-        TransactionResponse response = transactionService.withdraw(req, "ayman@test.com");
+        TransactionResponse response = transactionService.withdraw(req, "ayman@test.com", "key-1");
 
         assertThat(response.getType()).isEqualTo(TransactionType.WITHDRAW);
         assertThat(response.getAmount()).isEqualByComparingTo(BigDecimal.valueOf(500));
@@ -140,7 +144,7 @@ class TransactionServiceImplTest {
 
         when(accountRepository.findByAccountNumberForUpdate("MB00000000000001")).thenReturn(Optional.of(account));
 
-        assertThatThrownBy(() -> transactionService.withdraw(req, "ayman@test.com"))
+        assertThatThrownBy(() -> transactionService.withdraw(req, "ayman@test.com", "key-1"))
                 .isInstanceOf(InsufficientFundsException.class);
     }
 
@@ -150,7 +154,7 @@ class TransactionServiceImplTest {
 
         when(accountRepository.findByAccountNumberForUpdate("MB00000000000001")).thenReturn(Optional.of(account));
 
-        assertThatThrownBy(() -> transactionService.withdraw(req, "ayman@test.com"))
+        assertThatThrownBy(() -> transactionService.withdraw(req, "ayman@test.com", "key-1"))
                 .isInstanceOf(TransactionLimitExceededException.class)
                 .hasMessageContaining("10000");
     }
@@ -322,7 +326,7 @@ class TransactionServiceImplTest {
     void deposit_ThrowsException_WhenAmountHasMoreThanTwoDecimals(String amount) {
         TransactionRequest req = new TransactionRequest("MB00000000000001", new BigDecimal(amount), null);
 
-        assertThatThrownBy(() -> transactionService.deposit(req, "ayman@test.com"))
+        assertThatThrownBy(() -> transactionService.deposit(req, "ayman@test.com", "key-1"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("2 decimal places");
 
@@ -335,7 +339,7 @@ class TransactionServiceImplTest {
     void withdraw_ThrowsException_WhenAmountHasMoreThanTwoDecimals(String amount) {
         TransactionRequest req = new TransactionRequest("MB00000000000001", new BigDecimal(amount), null);
 
-        assertThatThrownBy(() -> transactionService.withdraw(req, "ayman@test.com"))
+        assertThatThrownBy(() -> transactionService.withdraw(req, "ayman@test.com", "key-1"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("2 decimal places");
 
@@ -359,11 +363,12 @@ class TransactionServiceImplTest {
     @ValueSource(strings = {"0.01", "10.5", "10.50", "100", "1E+2"})
     void deposit_AcceptsAmountWithUpToTwoDecimals(String amount) {
         TransactionRequest req = new TransactionRequest("MB00000000000001", new BigDecimal(amount), null);
+        stubReservation();
         when(accountRepository.findByAccountNumberForUpdate("MB00000000000001")).thenReturn(Optional.of(account));
         when(transactionRepository.save(any(TransactionRecord.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
 
-        TransactionResponse response = transactionService.deposit(req, "ayman@test.com");
+        TransactionResponse response = transactionService.deposit(req, "ayman@test.com", "key-1");
 
         assertThat(response.getAmount()).isEqualByComparingTo(amount);
         assertThat(account.getBalance()).isEqualByComparingTo(new BigDecimal("5000").add(new BigDecimal(amount)));
@@ -373,11 +378,12 @@ class TransactionServiceImplTest {
     void withdraw_AcceptsAmountEqualToBalanceAndLimit_RegardlessOfScale() {
         account.setBalance(new BigDecimal("10000"));
         TransactionRequest req = new TransactionRequest("MB00000000000001", new BigDecimal("10000.00"), null);
+        stubReservation();
         when(accountRepository.findByAccountNumberForUpdate("MB00000000000001")).thenReturn(Optional.of(account));
         when(transactionRepository.save(any(TransactionRecord.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
 
-        transactionService.withdraw(req, "ayman@test.com");
+        transactionService.withdraw(req, "ayman@test.com", "key-1");
 
         assertThat(account.getBalance()).isEqualByComparingTo(BigDecimal.ZERO);
     }
@@ -393,17 +399,237 @@ class TransactionServiceImplTest {
     }
 
 
+    @ParameterizedTest
+    @EnumSource(value = TransactionType.class, names = {"DEPOSIT", "WITHDRAW"})
+    void operation_StoresCompletedRecordWithResponse(TransactionType operation) {
+        stubSuccessfulOperation();
+
+        perform(operation, "500", "key-1");
+
+        IdempotencyKey saved = capturedRecord();
+        assertThat(saved.getStatus()).isEqualTo(IdempotencyStatus.COMPLETED);
+        assertThat(saved.getKeyHash()).hasSize(64);
+        assertThat(saved.getRequestHash()).hasSize(64);
+        assertThat(saved.getResponseBody()).contains(operation.name());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TransactionType.class, names = {"DEPOSIT", "WITHDRAW"})
+    void operation_ReplaysStoredResponse_WithoutTouchingBalances(TransactionType operation) {
+        stubSuccessfulOperation();
+        TransactionResponse first = perform(operation, "500", "key-1");
+        BigDecimal balanceAfterFirst = account.getBalance();
+        storedForLaterLookups(capturedRecord());
+
+        TransactionResponse replay = perform(operation, "500.00", "key-1");
+
+        assertThat(replay).isEqualTo(first);
+        assertThat(account.getBalance()).isEqualByComparingTo(balanceAfterFirst);
+        verifyNoInteractions(accountRepository, transactionRepository);
+        verify(idempotencyKeyRepository, never()).saveAndFlush(any());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TransactionType.class, names = {"DEPOSIT", "WITHDRAW"})
+    void operation_ThrowsConflict_WhenKeyReusedWithDifferentAmount(TransactionType operation) {
+        stubSuccessfulOperation();
+        perform(operation, "500", "key-1");
+        storedForLaterLookups(capturedRecord());
+
+        assertThatThrownBy(() -> perform(operation, "700", "key-1"))
+                .isInstanceOf(IdempotencyConflictException.class)
+                .hasMessageContaining("different request");
+
+        verifyNoInteractions(accountRepository, transactionRepository);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TransactionType.class, names = {"DEPOSIT", "WITHDRAW"})
+    void operation_ThrowsConflict_WhenStoredRequestIsInProgress(TransactionType operation) {
+        stubSuccessfulOperation();
+        perform(operation, "500", "key-1");
+        IdempotencyKey saved = capturedRecord();
+        saved.setStatus(IdempotencyStatus.IN_PROGRESS);
+        storedForLaterLookups(saved);
+
+        assertThatThrownBy(() -> perform(operation, "500", "key-1"))
+                .isInstanceOf(IdempotencyConflictException.class)
+                .hasMessageContaining("in progress");
+
+        verifyNoInteractions(accountRepository, transactionRepository);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TransactionType.class, names = {"DEPOSIT", "WITHDRAW"})
+    void operation_ThrowsConflict_WhenUniqueConstraintIsViolated(TransactionType operation) {
+        when(idempotencyKeyRepository.saveAndFlush(any(IdempotencyKey.class)))
+                .thenThrow(new DataIntegrityViolationException("duplicate key"));
+
+        assertThatThrownBy(() -> perform(operation, "500", "key-1"))
+                .isInstanceOf(IdempotencyConflictException.class);
+
+        verifyNoInteractions(accountRepository, transactionRepository);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TransactionType.class, names = {"DEPOSIT", "WITHDRAW"})
+    void operation_ThrowsConflict_WhenReservationCannotAcquireLock(TransactionType operation) {
+        when(idempotencyKeyRepository.saveAndFlush(any(IdempotencyKey.class)))
+                .thenThrow(new CannotAcquireLockException("lock wait timeout"));
+
+        assertThatThrownBy(() -> perform(operation, "500", "key-1"))
+                .isInstanceOf(IdempotencyConflictException.class);
+
+        verifyNoInteractions(accountRepository, transactionRepository);
+    }
+
+    @Test
+    void withdraw_DoesNotCompleteRecord_WhenWithdrawFails() {
+        stubReservation();
+        when(accountRepository.findByAccountNumberForUpdate("MB00000000000001")).thenReturn(Optional.of(account));
+
+        assertThatThrownBy(() -> perform(TransactionType.WITHDRAW, "9000", "key-1"))
+                .isInstanceOf(InsufficientFundsException.class);
+
+        IdempotencyKey saved = capturedRecord();
+        assertThat(saved.getStatus()).isEqualTo(IdempotencyStatus.IN_PROGRESS);
+        assertThat(saved.getResponseBody()).isNull();
+    }
+
+    @Test
+    void key_ThrowsConflict_WhenReusedAcrossOperations() {
+        stubSuccessfulOperation();
+        perform(TransactionType.DEPOSIT, "500", "key-1");
+        storedForLaterLookups(capturedRecord());
+
+        assertThatThrownBy(() -> perform(TransactionType.WITHDRAW, "500", "key-1"))
+                .isInstanceOf(IdempotencyConflictException.class)
+                .hasMessageContaining("different request");
+        assertThatThrownBy(() -> transactionService.transfer(transferRequest("500"), "ayman@test.com", "key-1"))
+                .isInstanceOf(IdempotencyConflictException.class)
+                .hasMessageContaining("different request");
+
+        verifyNoInteractions(accountRepository, transactionRepository);
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"", "   ", "MB00000000000002"})
+    void deposit_IgnoresTargetAccountNumberWhenMatchingRequests(String target) {
+        stubSuccessfulOperation();
+        TransactionResponse first = perform(TransactionType.DEPOSIT, "500", "key-1");
+        storedForLaterLookups(capturedRecord());
+
+        TransactionResponse replay = transactionService.deposit(
+                new TransactionRequest("MB00000000000001", new BigDecimal("500"), target), "ayman@test.com", "key-1");
+
+        assertThat(replay).isEqualTo(first);
+        verifyNoInteractions(accountRepository, transactionRepository);
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"", "   "})
+    void depositAndWithdraw_ThrowException_WhenIdempotencyKeyIsMissing(String key) {
+        for (TransactionType operation : new TransactionType[]{TransactionType.DEPOSIT, TransactionType.WITHDRAW}) {
+            assertThatThrownBy(() -> perform(operation, "500", key))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Idempotency-Key");
+        }
+
+        verifyNoInteractions(accountRepository, transactionRepository, idempotencyKeyRepository);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TransactionType.class, names = {"DEPOSIT", "WITHDRAW"})
+    void operation_ThrowsException_WhenIdempotencyKeyIsTooLong(TransactionType operation) {
+        assertThatThrownBy(() -> perform(operation, "500", "a".repeat(256)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("255");
+
+        verifyNoInteractions(accountRepository, transactionRepository, idempotencyKeyRepository);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TransactionType.class, names = {"DEPOSIT", "WITHDRAW"})
+    void operation_AcceptsKeyOfMaximumLength(TransactionType operation) {
+        stubSuccessfulOperation();
+
+        perform(operation, "500", "a".repeat(255));
+
+        assertThat(capturedRecord().getStatus()).isEqualTo(IdempotencyStatus.COMPLETED);
+    }
+
+    @Test
+    void transfer_ReplaysRecordStoredWithPreviousHashFormat() {
+        IdempotencyKey stored = previousFormatTransferRecord();
+        when(idempotencyKeyRepository.findByUserEmailAndKeyHash(eq("ayman@test.com"), any()))
+                .thenReturn(Optional.of(stored));
+
+        TransactionResponse replay = transactionService.transfer(transferRequest("500"), "ayman@test.com", "key-1");
+
+        assertThat(replay.getId()).isEqualTo(7L);
+        assertThat(replay.getType()).isEqualTo(TransactionType.TRANSFER);
+        verifyNoInteractions(accountRepository, transactionRepository);
+    }
+
+    @Test
+    void transfer_ThrowsConflict_WhenPreviousHashFormatRecordHasDifferentAmount() {
+        IdempotencyKey stored = previousFormatTransferRecord();
+        when(idempotencyKeyRepository.findByUserEmailAndKeyHash(eq("ayman@test.com"), any()))
+                .thenReturn(Optional.of(stored));
+
+        assertThatThrownBy(() -> transactionService.transfer(transferRequest("700"), "ayman@test.com", "key-1"))
+                .isInstanceOf(IdempotencyConflictException.class);
+
+        verifyNoInteractions(accountRepository, transactionRepository);
+    }
+
+
+    private IdempotencyKey previousFormatTransferRecord() {
+        return IdempotencyKey.builder()
+                .userEmail("ayman@test.com")
+                .requestHash("31803d4a179fdaf2f6ad1b8b4992a6c7bcb73f2efd164ca3bc32ccd561128d42")
+                .status(IdempotencyStatus.COMPLETED)
+                .responseBody("{\"id\":7,\"type\":\"TRANSFER\",\"amount\":500}")
+                .build();
+    }
+
+    private TransactionResponse perform(TransactionType operation, String amount, String key) {
+        TransactionRequest req = new TransactionRequest("MB00000000000001", new BigDecimal(amount), null);
+        return operation == TransactionType.DEPOSIT
+                ? transactionService.deposit(req, "ayman@test.com", key)
+                : transactionService.withdraw(req, "ayman@test.com", key);
+    }
+
+    private void stubSuccessfulOperation() {
+        stubReservation();
+        when(accountRepository.findByAccountNumberForUpdate("MB00000000000001")).thenReturn(Optional.of(account));
+        when(transactionRepository.save(any(TransactionRecord.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+    }
+
+    private void storedForLaterLookups(IdempotencyKey saved) {
+        when(idempotencyKeyRepository.findByUserEmailAndKeyHash("ayman@test.com", saved.getKeyHash()))
+                .thenReturn(Optional.of(saved));
+        clearInvocations(accountRepository, transactionRepository, idempotencyKeyRepository);
+    }
+
     private TransactionRequest transferRequest(String amount) {
         return new TransactionRequest("MB00000000000001", new BigDecimal(amount), "MB00000000000002");
     }
 
     private void stubSuccessfulTransfer() {
         TransactionRecord savedTr = buildTransactionRecord(TransactionType.TRANSFER, BigDecimal.valueOf(500));
-        when(idempotencyKeyRepository.saveAndFlush(any(IdempotencyKey.class)))
-                .thenAnswer(invocation -> invocation.getArgument(0));
+        stubReservation();
         when(accountRepository.findByAccountNumberForUpdate("MB00000000000001")).thenReturn(Optional.of(account));
         when(accountRepository.findByAccountNumberForUpdate("MB00000000000002")).thenReturn(Optional.of(targetAccount));
         when(transactionRepository.save(any())).thenReturn(savedTr);
+    }
+
+    private void stubReservation() {
+        when(idempotencyKeyRepository.saveAndFlush(any(IdempotencyKey.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
     }
 
     private IdempotencyKey capturedRecord() {

@@ -36,10 +36,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Optional;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 @Slf4j
 @Service
@@ -73,11 +74,17 @@ public class TransactionServiceImpl implements TransactionService {
 
     @Override
     @Transactional
-    public TransactionResponse deposit(TransactionRequest dto, String email) {
+    public TransactionResponse deposit(TransactionRequest dto, String email, String idempotencyKey) {
+        validateIdempotencyKey(idempotencyKey);
         validateAmountScale(dto.getAmount());
 
         log.info("Deposit attempt: amount={} account={} user={}", dto.getAmount(), dto.getAccountNumber(), email);
 
+        return executeIdempotently(TransactionType.DEPOSIT, dto, email, idempotencyKey,
+                () -> performDeposit(dto, email));
+    }
+
+    private TransactionResponse performDeposit(TransactionRequest dto, String email) {
         Account acc = findAccountForUpdate(dto.getAccountNumber());
         validateOwnership(acc, email, dto.getAccountNumber());
 
@@ -92,11 +99,17 @@ public class TransactionServiceImpl implements TransactionService {
 
     @Override
     @Transactional
-    public TransactionResponse withdraw(TransactionRequest dto, String email) {
+    public TransactionResponse withdraw(TransactionRequest dto, String email, String idempotencyKey) {
+        validateIdempotencyKey(idempotencyKey);
         validateAmountScale(dto.getAmount());
 
         log.info("Withdraw attempt: amount={} account={} user={}", dto.getAmount(), dto.getAccountNumber(), email);
 
+        return executeIdempotently(TransactionType.WITHDRAW, dto, email, idempotencyKey,
+                () -> performWithdraw(dto, email));
+    }
+
+    private TransactionResponse performWithdraw(TransactionRequest dto, String email) {
         Account acc = findAccountForUpdate(dto.getAccountNumber());
         validateOwnership(acc, email, dto.getAccountNumber());
 
@@ -133,16 +146,11 @@ public class TransactionServiceImpl implements TransactionService {
             throw new SameAccountTransferException();
         }
 
-        String keyHash = sha256Hex(idempotencyKey);
-        String requestHash = computeRequestHash(dto, email);
+        return executeIdempotently(TransactionType.TRANSFER, dto, email, idempotencyKey,
+                () -> performTransfer(dto, email));
+    }
 
-        Optional<IdempotencyKey> existing = idempotencyKeyRepository.findByUserEmailAndKeyHash(email, keyHash);
-        if (existing.isPresent()) {
-            return replay(existing.get(), requestHash);
-        }
-
-        IdempotencyKey idempotencyRecord = reserveIdempotencyKey(email, keyHash, requestHash);
-
+    private TransactionResponse performTransfer(TransactionRequest dto, String email) {
         if (dto.getAmount().compareTo(maxTransferAmount) > 0) {
             throw new TransactionLimitExceededException("TRANSFER", maxTransferAmount);
         }
@@ -177,13 +185,8 @@ public class TransactionServiceImpl implements TransactionService {
         TransactionRecord tr = saveTransaction(from, TransactionType.TRANSFER, dto.getAmount(),
                 "to:" + to.getAccountNumber());
 
-        TransactionResponse response = mapToResponse(tr);
-
-        idempotencyRecord.setResponseBody(toJson(response));
-        idempotencyRecord.setStatus(IdempotencyStatus.COMPLETED);
-
         log.info("Transfer successful: amount={} from={} to={}", dto.getAmount(), dto.getAccountNumber(), dto.getTargetAccountNumber());
-        return response;
+        return mapToResponse(tr);
     }
 
     @Override
@@ -214,7 +217,7 @@ public class TransactionServiceImpl implements TransactionService {
 
     private void validateIdempotencyKey(String idempotencyKey) {
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
-            throw new IllegalArgumentException("Idempotency-Key header is required for transfer");
+            throw new IllegalArgumentException("Idempotency-Key header is required");
         }
         if (idempotencyKey.length() > MAX_IDEMPOTENCY_KEY_LENGTH) {
             throw new IllegalArgumentException(
@@ -222,14 +225,40 @@ public class TransactionServiceImpl implements TransactionService {
         }
     }
 
-    private TransactionResponse replay(IdempotencyKey record, String requestHash) {
-        if (!record.getRequestHash().equals(requestHash)) {
+    private TransactionResponse executeIdempotently(TransactionType operation, TransactionRequest dto, String email,
+                                                    String idempotencyKey, Supplier<TransactionResponse> action) {
+        String keyHash = sha256Hex(idempotencyKey);
+        String requestHash = computeRequestHash(operation, dto, email);
+
+        Optional<IdempotencyKey> existing = idempotencyKeyRepository.findByUserEmailAndKeyHash(email, keyHash);
+        if (existing.isPresent()) {
+            return replay(existing.get(), matchesStoredRequest(existing.get(), operation, requestHash, dto, email));
+        }
+
+        IdempotencyKey idempotencyRecord = reserveIdempotencyKey(email, keyHash, requestHash);
+
+        TransactionResponse response = action.get();
+
+        idempotencyRecord.setResponseBody(toJson(response));
+        idempotencyRecord.setStatus(IdempotencyStatus.COMPLETED);
+        return response;
+    }
+
+    private boolean matchesStoredRequest(IdempotencyKey record, TransactionType operation, String requestHash,
+                                         TransactionRequest dto, String email) {
+        return record.getRequestHash().equals(requestHash)
+                || (operation == TransactionType.TRANSFER
+                && record.getRequestHash().equals(computeLegacyTransferHash(dto, email)));
+    }
+
+    private TransactionResponse replay(IdempotencyKey record, boolean sameRequest) {
+        if (!sameRequest) {
             throw new IdempotencyConflictException("Idempotency-Key was already used with a different request");
         }
         if (record.getStatus() != IdempotencyStatus.COMPLETED) {
             throw new IdempotencyConflictException("A request with this Idempotency-Key is still in progress");
         }
-        log.info("Idempotent replay: returning stored response, transfer not executed again");
+        log.info("Idempotent replay: returning stored response, operation not executed again");
         try {
             return objectMapper.readValue(record.getResponseBody(), TransactionResponse.class);
         } catch (JsonProcessingException e) {
@@ -252,12 +281,21 @@ public class TransactionServiceImpl implements TransactionService {
         }
     }
 
-    private static String computeRequestHash(TransactionRequest dto, String email) {
-        String canonical = Stream.of(
-                        email,
-                        dto.getAccountNumber(),
-                        dto.getTargetAccountNumber(),
-                        dto.getAmount().stripTrailingZeros().toString())
+    private static String computeRequestHash(TransactionType operation, TransactionRequest dto, String email) {
+        String targetAccountNumber = operation == TransactionType.TRANSFER ? dto.getTargetAccountNumber() : "";
+        return hashFields(operation.name(), email, dto.getAccountNumber(), targetAccountNumber, canonicalAmount(dto));
+    }
+
+    private static String computeLegacyTransferHash(TransactionRequest dto, String email) {
+        return hashFields(email, dto.getAccountNumber(), dto.getTargetAccountNumber(), canonicalAmount(dto));
+    }
+
+    private static String canonicalAmount(TransactionRequest dto) {
+        return dto.getAmount().stripTrailingZeros().toString();
+    }
+
+    private static String hashFields(String... fields) {
+        String canonical = Arrays.stream(fields)
                 .map(value -> value.length() + ":" + value)
                 .collect(Collectors.joining());
         return sha256Hex(canonical);
@@ -276,7 +314,7 @@ public class TransactionServiceImpl implements TransactionService {
         try {
             return objectMapper.writeValueAsString(response);
         } catch (JsonProcessingException e) {
-            throw new IllegalStateException("Could not serialize transfer response", e);
+            throw new IllegalStateException("Could not serialize transaction response", e);
         }
     }
 

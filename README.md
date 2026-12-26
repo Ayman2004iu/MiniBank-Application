@@ -25,7 +25,7 @@ The system handles user authentication, account management, and financial transa
 - **Configurable Transaction Limits** — per-transaction amount & daily transfer count via `application.yml`
 - **Pessimistic Write Locking** to prevent race conditions on concurrent transactions
 - **Deadlock Prevention** via consistent ordered account locking in transfers
-- **Idempotent Transfers** via `Idempotency-Key` header to prevent duplicate transfers on retries
+- **Idempotent Deposits, Withdrawals & Transfers** via `Idempotency-Key` header to prevent duplicate transactions on retries
 - Paginated Transaction History per Account (owner-only access)
 - Admin Dashboard — All Users, All Accounts, All Transactions
 - Global Exception Handling with structured JSON error responses
@@ -118,8 +118,8 @@ MySQL Database
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/api/transactions/deposit` | Deposit money into account |
-| POST | `/api/transactions/withdraw` | Withdraw money (max: 10,000 per transaction) |
+| POST | `/api/transactions/deposit` | Deposit money into account. Requires `Idempotency-Key` |
+| POST | `/api/transactions/withdraw` | Withdraw money (max: 10,000 per transaction). Requires `Idempotency-Key` |
 | POST | `/api/transactions/transfer` | Transfer between accounts (max: 50,000 / max 5 per day). Requires `Idempotency-Key` |
 | GET | `/api/transactions/history/{accountNumber}?page=0&size=10` | Paginated transaction history (owner only) |
 
@@ -172,6 +172,7 @@ Content-Type: application/json
 POST /api/transactions/deposit
 Authorization: Bearer <token>
 Content-Type: application/json
+Idempotency-Key: 9b2e7c41-0d5a-4f83-8a6c-1e4b7d9f2a60
 ```
 ```json
 {
@@ -299,21 +300,19 @@ Result: No deadlock — both threads follow the same locking order.
 
 ---
 
-## Idempotent Transfers
+## Idempotent Transactions
 
-`POST /api/transactions/transfer` requires an `Idempotency-Key` header (max 255 characters, a UUID is recommended). Generate one key per transfer and reuse it only when retrying that transfer. Keys are scoped to the authenticated user.
+`POST /api/transactions/deposit`, `/withdraw` and `/transfer` require an `Idempotency-Key` header (max 255 characters, a UUID is recommended). Generate one key per transaction and reuse it only when retrying that exact request. Keys are scoped to the authenticated user and shared across the three operations.
 
 | Case | Result |
 |------|--------|
 | Header missing or blank | 400 |
-| Same key, same payload, transfer already completed | 200 with the original response, balances untouched |
-| Same key, different payload | 409 |
+| Same key, same operation and payload, already completed | 200 with the original response, balances untouched |
+| Same key, different operation or payload | 409 |
 | Same key while the first request is still running | 409 (or the original response if it has just committed) |
-| Transfer failed (e.g. insufficient funds) | Nothing is stored, the same key can be retried |
+| Operation failed (e.g. insufficient funds) | Nothing is stored, the same key can be retried |
 
 The key is recorded in the same database transaction as the balance changes. Stored keys do not expire yet.
-
-Deposit and withdrawal do not use idempotency keys yet.
 
 ---
 
@@ -450,10 +449,10 @@ Tests use an **H2 in-memory database** — no MySQL or Docker required.
 |------|-----------|---------------|
 | Unit | `AuthServiceImplTest` | Register, login, duplicate user |
 | Unit | `AccountServiceImplTest` | Create, get, list accounts, ownership checks |
-| Unit | `TransactionServiceImplTest` | Deposit, withdraw, transfer, all limits |
+| Unit | `TransactionServiceImplTest` | Deposit, withdraw, transfer, all limits, idempotency |
 | Integration | `AuthControllerIntegrationTest` | Auth endpoints end-to-end |
 | Integration | `AccountControllerIntegrationTest` | Account endpoints end-to-end, including ownership enforcement |
-| Integration | `TransactionControllerIntegrationTest` | Transaction endpoints end-to-end |
+| Integration | `TransactionControllerIntegrationTest` | Transaction endpoints end-to-end, including idempotent retries and concurrency |
 | Integration | `AdminControllerIntegrationTest` | Admin endpoints, role enforcement |
 | Repository | `AccountRepositoryTest` | Repository queries |
 
@@ -480,7 +479,6 @@ GitHub Actions runs automatically on every push and pull request to `main`:
 - Email Notifications on transactions
 - Cloud Deployment (AWS / Railway)
 - Frontend Application with Angular
-- Idempotency support for deposit and withdrawal endpoints
 - Expiration and cleanup job for stored idempotency keys
 ---
 
