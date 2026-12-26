@@ -129,7 +129,7 @@ class TransactionControllerIntegrationTest {
 
     @Test
     void withdraw_Fails_WhenInsufficientFunds() throws Exception {
-        TransactionRequest req = new TransactionRequest(accountNumber, BigDecimal.valueOf(99999), null);
+        TransactionRequest req = new TransactionRequest(accountNumber, BigDecimal.valueOf(1000), null);
 
         mockMvc.perform(post("/api/transactions/withdraw")
                         .header("Authorization", "Bearer " + token)
